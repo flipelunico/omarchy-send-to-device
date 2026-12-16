@@ -1,0 +1,22 @@
+{
+  "title": "Send to Device",
+  "tooltip.idle": "Send to device",
+  "tooltip.target": "Send to %1",
+  "devices": "Devices",
+  "scan": "Scan",
+  "scanning": "Looking for devices…",
+  "noDevices": "No devices found. Open LocalSend on the other device (iPhone, Android, Mac or Windows) on the same network and scan again.",
+  "linkPlaceholder": "Paste a link or text",
+  "sendLink": "Send link",
+  "chooseFiles": "Choose files…",
+  "dropHint": "Tip: drop files on the bar icon",
+  "waiting": "Waiting for %1 to accept…",
+  "sending": "Sending… %1%",
+  "done": "Sent to %1",
+  "failed": "Failed: %1",
+  "pickDevice": "Pick a device first",
+  "filesCount": {
+    "one": "%1 file",
+    "other": "%1 files"
+  }
+}

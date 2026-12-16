@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.flipelunico.send-to-device",
+  "name": "Send to Device",
+  "version": "1.0.0",
+  "author": "flipelunico",
+  "description": "AirDrop-style sharing from the bar: send files and links to phones and computers on your network with LocalSend (iPhone, Android, Mac, Windows, Linux).",
+  "license": "MIT",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Send to Device",
+    "description": "Send files and links to nearby devices with LocalSend",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
