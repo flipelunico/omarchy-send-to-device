@@ -18,5 +18,12 @@
   "filesCount": {
     "one": "%1 file",
     "other": "%1 files"
-  }
+  },
+  "newDevice": "new",
+  "probe": "Scan network on %1",
+  "probeHint": "Look for LocalSend on every address of %1",
+  "confirm.title": "Send to %1 for the first time?",
+  "confirm.body": "Only continue if this is your device (%1, fingerprint %2…). It will be remembered, and later transfers only go to this exact device.",
+  "confirm.trust": "Trust and send",
+  "confirm.cancel": "Cancel"
 }

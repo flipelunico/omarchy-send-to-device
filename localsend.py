@@ -2,52 +2,89 @@
 """Minimal LocalSend v2 client used by the Send to Device Omarchy plugin.
 
 Commands (all output is one JSON object per line on stdout):
-  discover [--timeout S]              list LocalSend devices on the LAN
-  send-files IP PORT PROTO FILE...    send files to a device
-  send-text  IP PORT PROTO TEXT       send a text / link to a device
-  pick [TITLE]                        open the desktop file chooser
-  last                                print the last device used (or nothing)
+  discover [--timeout S] [--probe IFACE]   find LocalSend devices (multicast announce +
+                                           /register replies; --probe also scans
+                                           IFACE's /24, bounded)
+  interfaces                               list IPv4 interfaces that --probe accepts
+  send-files [--trust] FP IP PORT FILE...  send files to the device with fingerprint FP
+  send-text  [--trust] FP IP PORT TEXT     send a text / link to that device
+  state                                    print the last device used and trusted devices
+  pick [TITLE]                             open the desktop file chooser
+
+Security model
+  * Only HTTPS peers are supported. A LocalSend fingerprint is the SHA-256 of the
+    peer's TLS certificate, so every connection pins the peer certificate to the
+    expected fingerprint before any metadata or file content is sent. No redirects
+    are followed and there is no fallback to plain HTTP.
+  * Sending refuses devices that are not trusted yet. --trust records the device
+    as trusted after its identity is verified; the widget only passes it once the
+    user has confirmed a new recipient.
+  * Files are opened once, checked to be regular files, and uploaded from that
+    descriptor with exactly the announced number of bytes. A file that changes
+    or ends early fails the transfer.
 
 Protocol reference: https://github.com/localsend/protocol
 """
 
 import concurrent.futures
 import hashlib
+import http.client
 import ipaddress
 import json
 import mimetypes
 import os
+import re
 import secrets
 import socket
 import ssl
+import stat
 import struct
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 MULTICAST_GROUP = "224.0.0.167"
 DEFAULT_PORT = 53317
 API = "/api/localsend/v2"
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "send-to-device")
 LAST_FILE = os.path.join(STATE_DIR, "last-device.json")
+TRUST_FILE = os.path.join(STATE_DIR, "trusted-devices.json")
 CERT_FILE = os.path.join(STATE_DIR, "cert.pem")
 KEY_FILE = os.path.join(STATE_DIR, "key.pem")
+
 MAX_ALIAS = 64
 MAX_TEXT = 64 * 1024
+MAX_FILES = 100
+MAX_PEERS = 32            # devices kept per scan
+MAX_CANDIDATES = 64       # distinct announcements considered per scan
+MAX_PROBE_HOSTS = 254     # active probe: one /24 on one interface
+PROBE_WORKERS = 32
+VERIFY_WORKERS = 8
+MAX_TRUSTED = 200
 CHUNK = 256 * 1024
+FP_RE = re.compile(r"^[0-9A-F]{64}$")
 
 _ssl_ctx = None
 _fingerprint = None
+
+
+class IdentityError(Exception):
+    """The peer's certificate does not match the expected fingerprint."""
+
+
+class FileChangedError(Exception):
+    """A file changed or ended early while it was being sent."""
 
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
+
+# ------------------------------------------------------------------ identity
 
 def ensure_cert():
     """LocalSend 2.2+ (iOS) requires a client certificate (mTLS); our
@@ -76,28 +113,62 @@ def fingerprint():
 
 
 def ssl_ctx():
-    # Peers use self-signed certificates; identity is the fingerprint, not a
-    # CA chain, so server verification is disabled by design.
+    # Peers use self-signed certificates, so there is no CA chain to verify.
+    # Identity is checked by pinning the certificate hash (see pinned_request).
     global _ssl_ctx
     if _ssl_ctx is None:
         ensure_cert()
-        ctx = ssl.create_default_context()
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(CERT_FILE, KEY_FILE)
         _ssl_ctx = ctx
     return _ssl_ctx
 
 
-def my_info(port=DEFAULT_PORT, protocol="https", announce=None):
+def normalize_fp(value):
+    fp = str(value or "").strip().upper()
+    return fp if FP_RE.match(fp) else None
+
+
+def pinned_request(ip, port, method, path, expected_fp, body=None, headers=None, timeout=5.0, max_response=64 * 1024):
+    """One HTTPS request whose peer certificate must hash to expected_fp.
+
+    The certificate is checked right after the TLS handshake, before the request
+    line, headers or body are sent. Returns (status, parsed_json_or_None, peer_fp).
+    With expected_fp=None the certificate is not pinned, only reported (used to
+    learn a peer's identity during discovery, never for sending)."""
+    conn = http.client.HTTPSConnection(ip, port, context=ssl_ctx(), timeout=timeout)
+    try:
+        conn.connect()
+        der = conn.sock.getpeercert(binary_form=True)
+        peer_fp = hashlib.sha256(der).hexdigest().upper() if der else ""
+        if expected_fp is not None and peer_fp != expected_fp:
+            raise IdentityError("certificate does not match the device fingerprint")
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        raw = resp.read(max_response)
+        data = None
+        if raw:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                data = None
+        return resp.status, data, peer_fp
+    finally:
+        conn.close()
+
+
+def my_info(announce=None):
     info = {
         "alias": socket.gethostname()[:MAX_ALIAS] or "Omarchy",
         "version": "2.1",
         "deviceModel": "Omarchy",
         "deviceType": "desktop",
         "fingerprint": fingerprint(),
-        "port": port,
-        "protocol": protocol,
+        "port": DEFAULT_PORT,
+        "protocol": "https",
         "download": False,
     }
     if announce is not None:
@@ -106,10 +177,11 @@ def my_info(port=DEFAULT_PORT, protocol="https", announce=None):
 
 
 def clean_device(data, ip):
-    """Validate an untrusted device announcement; return a safe dict or None."""
+    """Validate an untrusted device announcement; return a safe dict or None.
+    Only HTTPS devices with a certificate-hash fingerprint are accepted."""
     if not isinstance(data, dict):
         return None
-    fp = str(data.get("fingerprint") or "")[:128]
+    fp = normalize_fp(data.get("fingerprint"))
     if not fp or fp == fingerprint():
         return None
     try:
@@ -118,8 +190,7 @@ def clean_device(data, ip):
         return None
     if not 1 <= port <= 65535:
         return None
-    proto = data.get("protocol") or "https"
-    if proto not in ("http", "https"):
+    if (data.get("protocol") or "https") != "https":
         return None
     try:
         ipaddress.IPv4Address(ip)
@@ -130,57 +201,201 @@ def clean_device(data, ip):
     dtype = str(data.get("deviceType") or "")
     if dtype not in ("mobile", "desktop", "web", "headless", "server"):
         dtype = ""
-    return {"alias": alias, "model": model, "type": dtype, "ip": ip, "port": port, "protocol": proto, "fingerprint": fp}
+    return {"alias": alias, "model": model, "type": dtype, "ip": ip, "port": port, "protocol": "https", "fingerprint": fp}
 
 
-def local_ipv4_networks():
-    """Return (ip, network) pairs for global IPv4 addresses on this host."""
+def verify_device(dev, timeout):
+    """Ask the device for its info over a connection pinned to its fingerprint.
+    Returns the refreshed device or None when it can't prove that identity."""
+    try:
+        status, data, _ = pinned_request(dev["ip"], dev["port"], "GET", f"{API}/info?fingerprint={fingerprint()}",
+                                         dev["fingerprint"], timeout=timeout)
+    except Exception:
+        return None
+    if status != 200 or not isinstance(data, dict):
+        return None
+    data = dict(data, port=dev["port"], protocol="https")
+    fresh = clean_device(data, dev["ip"])
+    if not fresh or fresh["fingerprint"] != dev["fingerprint"]:
+        return None
+    return fresh
+
+
+# ---------------------------------------------------------------- state
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, value):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(value, f)
+    os.replace(tmp, path)
+
+
+def trusted():
+    data = read_json(TRUST_FILE, {})
+    return {fp: v for fp, v in data.items() if normalize_fp(fp)} if isinstance(data, dict) else {}
+
+
+def trust(dev):
+    data = trusted()
+    data[dev["fingerprint"]] = {"alias": dev["alias"], "model": dev["model"], "trustedAt": int(time.time())}
+    if len(data) > MAX_TRUSTED:
+        data = dict(sorted(data.items(), key=lambda kv: kv[1].get("trustedAt", 0))[-MAX_TRUSTED:])
+    write_json(TRUST_FILE, data)
+
+
+def remember(dev):
+    try:
+        write_json(LAST_FILE, dev)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- network
+
+def local_interfaces():
+    """IPv4 interfaces with a global address: [{name, ip, network}], the
+    default-route interface first."""
     out = []
     try:
         res = subprocess.run(["ip", "-4", "-j", "addr", "show", "scope", "global"], capture_output=True, text=True, timeout=3)
         for iface in json.loads(res.stdout or "[]"):
             for a in iface.get("addr_info", []):
-                iface_net = ipaddress.IPv4Interface(f"{a['local']}/{a['prefixlen']}")
-                out.append((a["local"], iface_net.network))
+                if a.get("family") != "inet":
+                    continue
+                net = ipaddress.IPv4Interface(f"{a['local']}/{a['prefixlen']}").network
+                if net.num_addresses > 256:
+                    net = ipaddress.IPv4Interface(f"{a['local']}/24").network
+                out.append({"name": iface["ifname"], "ip": a["local"], "network": str(net)})
+                break
+        route = subprocess.run(["ip", "-4", "-j", "route", "show", "default"], capture_output=True, text=True, timeout=3)
+        default_dev = next((r.get("dev") for r in json.loads(route.stdout or "[]")), None)
+        out.sort(key=lambda i: i["name"] != default_dev)
     except Exception:
         pass
     return out
 
 
-def known_neighbors():
-    """IPv4 hosts the kernel has recently talked to (cheap, likely alive)."""
-    try:
-        res = subprocess.run(["ip", "-4", "-j", "neigh", "show"], capture_output=True, text=True, timeout=3)
-        return [n["dst"] for n in json.loads(res.stdout or "[]")
-                if n.get("dst") and not set(n.get("state", [])) & {"FAILED", "INCOMPLETE"}]
-    except Exception:
-        return []
-
-
-def http_json(url, body=None, timeout=5.0):
-    data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(url, data=data, method="POST" if body is not None else "GET")
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx()) as resp:
-        raw = resp.read(64 * 1024)
-        return resp.status, (json.loads(raw) if raw else None)
-
-
 # ---------------------------------------------------------------- discover
 
-def discover(timeout):
+class RegisterServer(HTTPServer):
+    """Short-lived HTTPS endpoint for LocalSend's /register replies.
+
+    Peers answer a multicast announcement by POSTing their info to the
+    announcer over HTTPS. Only that endpoint exists, bodies are capped, every
+    connection gets a short timeout (TLS handshake included), and requests are
+    handled one at a time. Registrations are only candidates: each one is
+    verified by a pinned connection before it is shown."""
+
+    def __init__(self, on_register):
+        self.on_register = on_register
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.tls.load_cert_chain(CERT_FILE, KEY_FILE)
+        super().__init__(("0.0.0.0", DEFAULT_PORT), RegisterHandler)
+
+    def server_bind(self):
+        # Skip HTTPServer's reverse-DNS lookup, which can stall for seconds.
+        self.socket.bind(self.server_address)
+        self.server_address = self.socket.getsockname()
+        self.server_name, self.server_port = "localhost", self.server_address[1]
+
+    def get_request(self):
+        sock, addr = self.socket.accept()
+        sock.settimeout(2.0)
+        return self.tls.wrap_socket(sock, server_side=True), addr
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+class RegisterHandler(BaseHTTPRequestHandler):
+    timeout = 2.0
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, body=b""):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path.split("?")[0] != API + "/register":
+            return self.reply(404)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self.reply(400)
+        if not 0 < length <= 64 * 1024:
+            return self.reply(413)
+        try:
+            self.server.on_register(json.loads(self.rfile.read(length)), self.client_address[0])
+        except Exception:
+            return self.reply(400)
+        self.reply(200, json.dumps(my_info()).encode())
+
+    def do_GET(self):
+        self.reply(404)
+
+
+def discover(timeout, probe_iface=None):
+    start = time.monotonic()
+    deadline = start + timeout
+    # Hard ceiling: whatever is still running is abandoned and the process ends.
+    hard_deadline = deadline + 3.0
+    threading.Thread(target=lambda: (time.sleep(max(0.0, hard_deadline - time.monotonic())), os._exit(0)),
+                     daemon=True).start()
+
     found = {}
+    seen = set()
+    pending = []
     lock = threading.Lock()
+    verifier = concurrent.futures.ThreadPoolExecutor(max_workers=VERIFY_WORKERS)
 
-    def add(data, ip):
-        dev = clean_device(data, ip)
-        if dev:
+    def remaining():
+        return max(0.2, hard_deadline - 1.0 - time.monotonic())
+
+    def check(dev):
+        fresh = verify_device(dev, timeout=min(2.0, remaining()))
+        if fresh:
             with lock:
-                found.setdefault(dev["fingerprint"], dev)
+                if len(found) < MAX_PEERS:
+                    found.setdefault(fresh["fingerprint"], fresh)
 
-    # 1. Multicast listener: peers announce themselves when LocalSend opens or
-    #    refreshes, and answer our announcement over UDP.
+    def candidate(data, ip):
+        dev = clean_device(data, ip)
+        if not dev:
+            return
+        key = (dev["fingerprint"], ip, dev["port"])
+        with lock:
+            if key in seen or len(seen) >= MAX_CANDIDATES:
+                return
+            seen.add(key)
+            pending.append(verifier.submit(check, dev))
+
+    # 1. Peers answer our announcement by registering over HTTPS (LocalSend's
+    #    normal reply); the port can be taken by the LocalSend desktop app.
+    register_server = None
+    try:
+        register_server = RegisterServer(candidate)
+        threading.Thread(target=register_server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True).start()
+    except OSError:
+        register_server = None
+
+    # 2. Multicast: peers announce themselves when LocalSend opens or refreshes,
+    #    and some reply to our announcement over UDP.
     stop = threading.Event()
     try:
         listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -196,16 +411,14 @@ def discover(timeout):
             while not stop.is_set():
                 try:
                     data, addr = listener.recvfrom(8192)
-                    add(json.loads(data), addr[0])
+                    candidate(json.loads(data), addr[0])
                 except Exception:
                     continue
 
         threading.Thread(target=listen, daemon=True).start()
     except OSError:
-        pass  # port busy without SO_REUSEPORT; the direct probes still work
+        pass  # port busy without SO_REUSEPORT (e.g. the LocalSend desktop app)
 
-    # 2. Announce ourselves on the standard port (the one the firewall allows).
-    #    Nothing listens there for TCP, so peers fall back to a UDP reply.
     sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
     announcement = json.dumps(my_info(announce=True)).encode()
@@ -220,46 +433,51 @@ def discover(timeout):
 
     threading.Thread(target=announce, daemon=True).start()
 
-    # 3. Probe hosts directly: known neighbours first, then the rest of the subnet.
-    own_ips = set()
-    subnet = []
-    nets = []
-    for own, net in local_ipv4_networks():
-        own_ips.add(own)
-        if net.num_addresses > 256:  # probe at most the /24 around us; multicast covers the rest
-            net = ipaddress.IPv4Interface(f"{own}/24").network
-        nets.append(net)
-        subnet.extend(str(h) for h in net.hosts())
-    neighbors = [ip for ip in known_neighbors()
-                 if any(ipaddress.IPv4Address(ip) in n for n in nets)]
-    hosts = [h for h in dict.fromkeys(neighbors + subnet) if h not in own_ips]
+    # 3. Optional, explicit active probe of one interface's /24.
+    prober = None
+    if probe_iface:
+        iface = next((i for i in local_interfaces() if i["name"] == probe_iface), None)
+        if iface is None:
+            emit({"event": "error", "message": f"Unknown network interface: {probe_iface}"[:200]})
+            os._exit(1)
+        net = ipaddress.IPv4Network(iface["network"])
+        hosts = [str(h) for h in net.hosts() if str(h) != iface["ip"]][:MAX_PROBE_HOSTS]
 
-    def probe(ip):
-        for proto in ("https", "http"):
-            try:
-                _, data = http_json(f"{proto}://{ip}:{DEFAULT_PORT}{API}/info?fingerprint={fingerprint()}", timeout=1.5)
-                if isinstance(data, dict):
-                    data.setdefault("port", DEFAULT_PORT)
-                    data.setdefault("protocol", proto)
-                    add(data, ip)
+        def probe(ip):
+            if time.monotonic() > deadline:
                 return
-            except (ConnectionRefusedError, socket.timeout, TimeoutError):
-                return  # nothing listening, don't retry the other scheme
+            try:
+                # Learn the certificate hash, then require the announced
+                # fingerprint to be that hash.
+                status, data, peer_fp = pinned_request(ip, DEFAULT_PORT, "GET", f"{API}/info?fingerprint={fingerprint()}",
+                                                       None, timeout=min(1.0, remaining()))
             except Exception:
-                continue
+                return
+            if status == 200 and isinstance(data, dict) and normalize_fp(data.get("fingerprint")) == peer_fp:
+                dev = clean_device(dict(data, port=DEFAULT_PORT, protocol="https"), ip)
+                if dev:
+                    with lock:
+                        if len(found) < MAX_PEERS:
+                            found.setdefault(dev["fingerprint"], dev)
 
-    deadline = time.monotonic() + timeout
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=128)
-    futures = [pool.submit(probe, ip) for ip in hosts]
-    concurrent.futures.wait(futures, timeout=max(0.5, deadline - time.monotonic()))
-    pool.shutdown(wait=False, cancel_futures=True)
+        prober = concurrent.futures.ThreadPoolExecutor(max_workers=PROBE_WORKERS)
+        for ip in hosts:
+            prober.submit(probe, ip)
 
-    remaining = deadline - time.monotonic()
-    if remaining > 0:
-        time.sleep(remaining)
+    # 4. Collect until the deadline, give in-flight verifications a moment, report.
+    time.sleep(max(0.0, deadline - time.monotonic()))
     stop.set()
+    if register_server:
+        threading.Thread(target=register_server.shutdown, daemon=True).start()
+    if prober:
+        prober.shutdown(wait=False, cancel_futures=True)
+    with lock:
+        waiting = list(pending)
+    concurrent.futures.wait(waiting, timeout=1.5)
+    verifier.shutdown(wait=False, cancel_futures=True)
 
-    devices = sorted(found.values(), key=lambda d: (d["type"] != "mobile", d["alias"].lower()))
+    with lock:
+        devices = sorted(found.values(), key=lambda d: (d["type"] != "mobile", d["alias"].lower()))[:MAX_PEERS]
     emit({"event": "devices", "devices": devices})
 
 
@@ -318,43 +536,48 @@ def pick(title):
     if paths is None:
         emit({"event": "error", "message": "No file chooser available (xdg-desktop-portal, zenity or kdialog)"})
         return 1
-    emit({"event": "picked", "paths": [p for p in paths if os.path.isfile(p)]})
+    emit({"event": "picked", "paths": [p for p in paths if os.path.isfile(p)][:MAX_FILES]})
     return 0
 
 
 # -------------------------------------------------------------------- send
 
-def remember(device):
-    try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        with open(LAST_FILE, "w") as f:
-            json.dump(device, f)
-    except OSError:
-        pass
+class OpenedFile:
+    """A regular file opened once; uploads read exactly the size seen at open."""
 
+    def __init__(self, path):
+        self.name = os.path.basename(path)
+        self.fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOCTTY | os.O_NONBLOCK)
+        st = os.fstat(self.fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(self.fd)
+            raise ValueError(f"Not a regular file: {self.name}")
+        self.size = st.st_size
+        self.signature = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
-def device_alias(ip, port, proto):
-    try:
-        _, data = http_json(f"{proto}://{ip}:{port}{API}/info", timeout=2)
-        dev = clean_device(data, ip)
-        if dev:
-            return dev
-    except Exception:
-        pass
-    return {"alias": ip, "model": "", "type": "", "ip": ip, "port": port, "protocol": proto, "fingerprint": ""}
+    def check_unchanged(self):
+        st = os.fstat(self.fd)
+        if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != self.signature:
+            raise FileChangedError(f"{self.name} changed while sending")
 
+    def chunks(self, on_progress=None):
+        self.check_unchanged()
+        offset = 0
+        while offset < self.size:
+            chunk = os.pread(self.fd, min(CHUNK, self.size - offset), offset)
+            if not chunk:
+                raise FileChangedError(f"{self.name} ended early while sending")
+            offset += len(chunk)
+            if on_progress:
+                on_progress(len(chunk))
+            yield chunk
+        self.check_unchanged()
 
-def prepare(base, files_meta):
-    body = {"info": my_info(), "files": files_meta}
-    req = urllib.request.Request(base + "/prepare-upload", data=json.dumps(body).encode(), method="POST")
-    req.add_header("Content-Type", "application/json")
-    try:
-        # Blocks until the person accepts or declines on the phone.
-        with urllib.request.urlopen(req, timeout=180, context=ssl_ctx()) as resp:
-            raw = resp.read(256 * 1024)
-            return resp.status, (json.loads(raw) if raw else None)
-    except urllib.error.HTTPError as e:
-        return e.code, None
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
 
 
 PREPARE_ERRORS = {
@@ -365,16 +588,35 @@ PREPARE_ERRORS = {
 }
 
 
-def send(ip, port, proto, files_meta, sources):
-    base = f"{proto}://{ip}:{port}{API}"
+def send(target, files_meta, sources, allow_trust):
+    fp, ip, port = target
+    known = trusted()
+    if fp not in known and not allow_trust:
+        emit({"event": "untrusted", "fingerprint": fp})
+        return 3
+
+    # Prove the device's identity before telling it anything about the files.
+    dev = verify_device({"ip": ip, "port": port, "fingerprint": fp}, timeout=5)
+    if not dev:
+        emit({"event": "error", "message": "Could not verify the device's identity (is LocalSend open?)"})
+        return 1
+    if fp not in known:
+        trust(dev)
+
     emit({"event": "waiting"})
+    body = json.dumps({"info": my_info(), "files": files_meta}).encode()
     try:
-        status, data = prepare(base, files_meta)
+        # Blocks until the person accepts or declines on the device.
+        status, data, _ = pinned_request(ip, port, "POST", f"{API}/prepare-upload", fp, body=body,
+                                         headers={"Content-Type": "application/json"},
+                                         timeout=180, max_response=256 * 1024)
+    except IdentityError:
+        emit({"event": "error", "message": "Device identity changed, transfer stopped"})
+        return 1
     except Exception as e:
-        emit({"event": "error", "message": f"Could not reach {ip}: {e.__class__.__name__}"})
+        emit({"event": "error", "message": f"Could not reach the device: {e.__class__.__name__}"})
         return 1
 
-    dev = device_alias(ip, port, proto)
     if status == 204:
         remember(dev)
         emit({"event": "done", "alias": dev["alias"]})
@@ -383,49 +625,46 @@ def send(ip, port, proto, files_meta, sources):
         emit({"event": "error", "message": PREPARE_ERRORS.get(status, f"Unexpected response ({status})")})
         return 1
 
-    session = str(data.get("sessionId") or "")
-    tokens = data.get("files") or {}
-    total = sum(m["size"] for fid, m in files_meta.items() if fid in tokens)
-    sent = 0
-    last_emit = 0.0
-    for fid, token in tokens.items():
-        if fid not in sources:
-            continue
-        query = urllib.parse.urlencode({"sessionId": session, "fileId": fid, "token": str(token)})
+    session = str(data.get("sessionId") or "")[:256]
+    tokens = data.get("files") if isinstance(data.get("files"), dict) else {}
+    accepted = [fid for fid in tokens if fid in sources]
+    total = sum(files_meta[fid]["size"] for fid in accepted)
+    progress = {"sent": 0, "last": 0.0}
+
+    def on_progress(n):
+        progress["sent"] += n
+        now = time.monotonic()
+        if now - progress["last"] > 0.25:
+            progress["last"] = now
+            emit({"event": "progress", "sent": progress["sent"], "total": total})
+
+    for fid in accepted:
         src = sources[fid]
-        size = files_meta[fid]["size"]
-
-        def body():
-            nonlocal sent, last_emit
-            if isinstance(src, bytes):
-                sent += len(src)
-                yield src
-                return
-            with open(src, "rb") as f:
-                while True:
-                    chunk = f.read(CHUNK)
-                    if not chunk:
-                        break
-                    sent += len(chunk)
-                    now = time.monotonic()
-                    if now - last_emit > 0.25:
-                        last_emit = now
-                        emit({"event": "progress", "sent": sent, "total": total})
-                    yield chunk
-
-        req = urllib.request.Request(base + "/upload?" + query, data=body(), method="POST")
-        req.add_header("Content-Length", str(size))
-        req.add_header("Content-Type", "application/octet-stream")
+        query = urllib.parse.urlencode({"sessionId": session, "fileId": fid, "token": str(tokens[fid])[:512]})
+        if isinstance(src, bytes):
+            payload = src
+            on_progress(len(src))
+        else:
+            payload = src.chunks(on_progress)
         try:
-            with urllib.request.urlopen(req, timeout=60, context=ssl_ctx()) as resp:
-                resp.read(1024)
+            status, _, _ = pinned_request(ip, port, "POST", f"{API}/upload?{query}", fp, body=payload,
+                                          headers={"Content-Type": "application/octet-stream",
+                                                   "Content-Length": str(files_meta[fid]["size"])},
+                                          timeout=60)
+            if status != 200:
+                raise RuntimeError(f"upload rejected ({status})")
         except Exception as e:
             try:
-                urllib.request.urlopen(urllib.request.Request(base + "/cancel?sessionId=" + urllib.parse.quote(session), method="POST"),
-                                       timeout=3, context=ssl_ctx())
+                pinned_request(ip, port, "POST", f"{API}/cancel?" + urllib.parse.urlencode({"sessionId": session}), fp, timeout=3)
             except Exception:
                 pass
-            emit({"event": "error", "message": f"Upload failed: {e.__class__.__name__}"})
+            if isinstance(e, FileChangedError):
+                message = str(e)
+            elif isinstance(e, IdentityError):
+                message = "Device identity changed, transfer stopped"
+            else:
+                message = f"Upload failed: {e.__class__.__name__}"
+            emit({"event": "error", "message": message[:200]})
             return 1
 
     emit({"event": "progress", "sent": total, "total": total})
@@ -434,19 +673,20 @@ def send(ip, port, proto, files_meta, sources):
     return 0
 
 
-def file_meta(path):
-    st = os.stat(path)
-    name = os.path.basename(path)
-    return {"id": secrets.token_hex(8), "fileName": name, "size": st.st_size,
-            "fileType": mimetypes.guess_type(name)[0] or "application/octet-stream"}
-
-
-def validate_target(ip, port, proto):
-    ipaddress.IPv4Address(ip)
-    port = int(port)
-    if not 1 <= port <= 65535 or proto not in ("http", "https"):
-        raise ValueError("bad target")
-    return ip, port, proto
+def parse_target(args):
+    allow_trust = bool(args) and args[0] == "--trust"
+    if allow_trust:
+        args = args[1:]
+    if len(args) < 4:
+        raise ValueError("missing arguments")
+    fp = normalize_fp(args[0])
+    if not fp:
+        raise ValueError("bad fingerprint")
+    ip = str(ipaddress.IPv4Address(args[1]))
+    port = int(args[2])
+    if not 1 <= port <= 65535:
+        raise ValueError("bad port")
+    return allow_trust, (fp, ip, port), args[3:]
 
 
 def main(argv):
@@ -456,50 +696,61 @@ def main(argv):
     cmd, args = argv[0], argv[1:]
     try:
         if cmd == "discover":
-            timeout = 4.0
-            if args[:1] == ["--timeout"] and len(args) > 1:
-                timeout = max(1.0, min(15.0, float(args[1])))
-            discover(timeout)
+            timeout, probe = 4.0, None
+            i = 0
+            while i < len(args):
+                if args[i] == "--timeout" and i + 1 < len(args):
+                    timeout = max(1.0, min(10.0, float(args[i + 1])))
+                    i += 2
+                elif args[i] == "--probe" and i + 1 < len(args):
+                    probe = args[i + 1][:32]
+                    i += 2
+                else:
+                    raise ValueError(f"unknown option {args[i]}")
+            discover(timeout, probe)
             sys.stdout.flush()
-            os._exit(0)  # don't wait for in-flight subnet probes to time out
+            os._exit(0)  # don't wait for abandoned probes
+        if cmd == "interfaces":
+            emit({"event": "interfaces", "interfaces": local_interfaces()[:8]})
+            return 0
+        if cmd == "state":
+            last = read_json(LAST_FILE, None)
+            last_fp = normalize_fp(last.get("fingerprint")) if isinstance(last, dict) else None
+            emit({"event": "state", "lastFingerprint": last_fp or "", "trusted": sorted(trusted().keys())})
+            return 0
         if cmd == "pick":
             return pick(" ".join(args)[:200] or "Send to Device")
-        if cmd == "last":
-            try:
-                with open(LAST_FILE) as f:
-                    d = json.load(f)
-                dev = clean_device({"alias": d.get("alias"), "deviceModel": d.get("model"), "deviceType": d.get("type"),
-                                   "port": d.get("port"), "protocol": d.get("protocol"),
-                                   "fingerprint": d.get("fingerprint") or "last"}, str(d.get("ip", "")))
-                if dev:
-                    emit({"event": "last", "device": dev})
-            except (OSError, ValueError):
-                pass
-            return 0
-        if cmd == "send-files" and len(args) >= 4:
-            ip, port, proto = validate_target(*args[:3])
+        if cmd == "send-files":
+            allow_trust, target, paths = parse_target(args)
+            if len(paths) > MAX_FILES:
+                raise ValueError(f"at most {MAX_FILES} files")
             metas, sources = {}, {}
-            for p in args[3:]:
-                p = os.path.abspath(p)
-                if not os.path.isfile(p):
-                    emit({"event": "error", "message": f"Not a file: {os.path.basename(p)}"})
-                    return 1
-                m = file_meta(p)
-                metas[m["id"]] = m
-                sources[m["id"]] = p
-            return send(ip, port, proto, metas, sources)
-        if cmd == "send-text" and len(args) == 4:
-            ip, port, proto = validate_target(*args[:3])
-            text = args[3].strip()
-            if not text:
-                emit({"event": "error", "message": "Nothing to send"})
-                return 1
-            data = text[:MAX_TEXT].encode()
+            try:
+                for p in paths:
+                    try:
+                        opened = OpenedFile(os.path.abspath(p))
+                    except (OSError, ValueError) as e:
+                        emit({"event": "error", "message": (str(e) if isinstance(e, ValueError) else f"Cannot open {os.path.basename(p)}")[:200]})
+                        return 1
+                    fid = secrets.token_hex(8)
+                    metas[fid] = {"id": fid, "fileName": opened.name, "size": opened.size,
+                                  "fileType": mimetypes.guess_type(opened.name)[0] or "application/octet-stream"}
+                    sources[fid] = opened
+                return send(target, metas, sources, allow_trust)
+            finally:
+                for src in sources.values():
+                    src.close()
+        if cmd == "send-text":
+            allow_trust, target, rest = parse_target(args)
+            if len(rest) != 1 or not rest[0].strip():
+                raise ValueError("nothing to send")
+            text = rest[0].strip()[:MAX_TEXT]
+            data = text.encode()
             fid = secrets.token_hex(8)
-            metas = {fid: {"id": fid, "fileName": fid + ".txt", "size": len(data), "fileType": "text/plain", "preview": text[:MAX_TEXT]}}
-            return send(ip, port, proto, metas, {fid: data})
+            metas = {fid: {"id": fid, "fileName": fid + ".txt", "size": len(data), "fileType": "text/plain", "preview": text}}
+            return send(target, metas, {fid: data}, allow_trust)
     except (ValueError, IndexError) as e:
-        emit({"event": "error", "message": f"Invalid arguments: {e}"})
+        emit({"event": "error", "message": f"Invalid arguments: {e}"[:200]})
         return 2
     print(__doc__, file=sys.stderr)
     return 2

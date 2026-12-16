@@ -18,5 +18,12 @@
   "filesCount": {
     "one": "%1 archivo",
     "other": "%1 archivos"
-  }
+  },
+  "newDevice": "nuevo",
+  "probe": "Escanear red en %1",
+  "probeHint": "Buscar LocalSend en todas las direcciones de %1",
+  "confirm.title": "¿Enviar a %1 por primera vez?",
+  "confirm.body": "Continúa solo si es tu dispositivo (%1, huella %2…). Quedará recordado, y los próximos envíos solo irán a este mismo dispositivo.",
+  "confirm.trust": "Confiar y enviar",
+  "confirm.cancel": "Cancelar"
 }
