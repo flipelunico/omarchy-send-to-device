@@ -56,12 +56,13 @@ BarWidget {
     return String(fp || "").slice(0, 16).replace(/(.{4})(?=.)/g, "$1 ")
   }
 
-  // Multicast only, unless the user asks to scan one interface's network.
+  // Multicast on the default-route interface, unless the user asks to scan
+  // one interface's network.
   function scan(probeInterface) {
     if (scanning) return
     scanning = true
     var cmd = ["python3", "-I", helper, "discover", "--timeout", "4"]
-    if (probeInterface) cmd.push("--probe", probeInterface)
+    if (probeInterface) cmd.push("--interface", probeInterface, "--probe")
     scanProc.command = cmd
     scanProc.running = true
   }

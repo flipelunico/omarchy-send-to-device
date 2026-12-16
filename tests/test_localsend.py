@@ -4,6 +4,8 @@ Run from the plugin folder:  python3 -m unittest discover -s tests
 """
 
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 import ssl
@@ -257,13 +259,14 @@ class Discovery(unittest.TestCase):
         self.assertLess(elapsed, 1 + 3 + 1)
 
     def test_unknown_interface_rejected(self):
-        events, _ = self.run_helper("discover", "--timeout", "1", "--probe", "nope0")
+        events, _ = self.run_helper("discover", "--timeout", "1", "--interface", "nope0", "--probe")
         self.assertEqual(events[-1]["event"], "error")
 
     def test_interfaces_listed_as_24(self):
         events, _ = self.run_helper("interfaces")
         for iface in events[-1]["interfaces"]:
             self.assertGreaterEqual(int(iface["network"].split("/")[1]), 24)
+            self.assertIn(ipaddress.IPv4Address(iface["ip"]), ipaddress.IPv4Network(iface["subnet"]))
 
     def test_limits(self):
         self.assertLessEqual(localsend.MAX_PROBE_HOSTS, 254)
@@ -272,15 +275,21 @@ class Discovery(unittest.TestCase):
 
 
 class Registration(unittest.TestCase):
-    """A device answering our announcement through /register is listed only
-    when a pinned connection proves the fingerprint it claims."""
+    """Discovery only listens on the default-route interface's address and only
+    accepts peers inside its subnet; a registered device is listed only after a
+    pinned connection proves the fingerprint it claims."""
 
     @classmethod
     def setUpClass(cls):
+        ifaces = localsend.local_interfaces()
+        if not ifaces:
+            raise unittest.SkipTest("no network interface with a global IPv4 address")
+        cls.iface = ifaces[0]
         cls.certdir = tempfile.mkdtemp()
         cert, key, cls.fp = make_cert(cls.certdir)
         FakeDevice.fp = cls.fp
-        cls.server = QuietServer(("127.0.0.1", 0), FakeDevice)
+        # The fake device lives on the interface address, inside the subnet.
+        cls.server = QuietServer((cls.iface["ip"], 0), FakeDevice)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(cert, key)
         cls.server.socket = ctx.wrap_socket(cls.server.socket, server_side=True)
@@ -290,23 +299,31 @@ class Registration(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
 
-    def register(self, fp, timeout=3):
-        proc = subprocess.Popen([sys.executable, "-I", HELPER, "discover", "--timeout", str(timeout)],
-                                stdout=subprocess.PIPE, text=True, env={**os.environ, "XDG_STATE_HOME": STATE})
+    @staticmethod
+    def client_ctx():
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    def post_register(self, host, port, fp):
         body = json.dumps({"alias": "Fake", "deviceType": "mobile", "fingerprint": fp,
                            "port": self.server.server_port, "protocol": "https"})
+        conn = http.client.HTTPSConnection(host, port, context=self.client_ctx(), timeout=2)
+        try:
+            conn.request("POST", localsend.API + "/register", body=body, headers={"Content-Type": "application/json"})
+            return conn.getresponse().status
+        finally:
+            conn.close()
+
+    def register(self, fp, timeout=3):
+        proc = subprocess.Popen([sys.executable, "-I", HELPER, "discover", "--timeout", str(timeout)],
+                                stdout=subprocess.PIPE, text=True, env={**os.environ, "XDG_STATE_HOME": STATE})
         status = None
         for _ in range(20):
             time.sleep(0.1)
             try:
-                import http.client
-                conn = http.client.HTTPSConnection("127.0.0.1", localsend.DEFAULT_PORT, context=ctx, timeout=2)
-                conn.request("POST", localsend.API + "/register", body=body, headers={"Content-Type": "application/json"})
-                status = conn.getresponse().status
-                conn.close()
+                status = self.post_register(self.iface["ip"], localsend.DEFAULT_PORT, fp)
                 break
             except OSError:
                 continue
@@ -314,8 +331,8 @@ class Registration(unittest.TestCase):
         if status is None:
             self.skipTest("port 53317 is busy (LocalSend desktop running?)")
         self.assertEqual(status, 200)
-        # Only the fake device on loopback; real devices on the LAN may answer too.
-        return [d for d in json.loads(out.splitlines()[-1])["devices"] if d["ip"] == "127.0.0.1"]
+        # Only the fake device; real devices on the LAN may answer too.
+        return [d for d in json.loads(out.splitlines()[-1])["devices"] if d["port"] == self.server.server_port]
 
     def test_verified_registration_listed(self):
         devices = self.register(self.fp)
@@ -324,6 +341,31 @@ class Registration(unittest.TestCase):
     def test_spoofed_fingerprint_not_listed(self):
         self.assertEqual(self.register(FP_A), [])
 
+    def test_listener_not_on_loopback(self):
+        proc = subprocess.Popen([sys.executable, "-I", HELPER, "discover", "--timeout", "2"],
+                                stdout=subprocess.PIPE, text=True, env={**os.environ, "XDG_STATE_HOME": STATE})
+        time.sleep(0.6)
+        with self.assertRaises(OSError):
+            self.post_register("127.0.0.1", localsend.DEFAULT_PORT, self.fp)
+        proc.communicate(timeout=15)
+
+    def test_out_of_scope_rejected_before_handshake(self):
+        seen = []
+        outside = ipaddress.IPv4Network("198.51.100.0/24")  # TEST-NET-2, never ours
+        server = localsend.RegisterServer(lambda data, ip: seen.append(ip), self.iface["ip"], outside, port=0)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        try:
+            with self.assertRaises((OSError, http.client.HTTPException)):
+                self.post_register(self.iface["ip"], server.server_port, self.fp)
+        finally:
+            server.shutdown()
+        self.assertEqual(seen, [])
+
+    def test_in_scope_helper(self):
+        net = ipaddress.IPv4Network("192.168.4.0/22")
+        self.assertTrue(localsend.in_scope("192.168.7.9", net))
+        self.assertFalse(localsend.in_scope("10.0.0.1", net))
+        self.assertFalse(localsend.in_scope("not-an-ip", net))
 
 if __name__ == "__main__":
     unittest.main()

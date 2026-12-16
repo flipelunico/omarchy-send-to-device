@@ -2,9 +2,11 @@
 """Minimal LocalSend v2 client used by the Send to Device Omarchy plugin.
 
 Commands (all output is one JSON object per line on stdout):
-  discover [--timeout S] [--probe IFACE]   find LocalSend devices (multicast announce +
-                                           /register replies; --probe also scans
-                                           IFACE's /24, bounded)
+  discover [--timeout S] [--interface IFACE] [--probe]
+                                           find LocalSend devices on one interface
+                                           (default: the default-route one) via
+                                           multicast + /register replies; --probe
+                                           also scans its /24, bounded
   interfaces                               list IPv4 interfaces that --probe accepts
   send-files [--trust] FP IP PORT FILE...  send files to the device with fingerprint FP
   send-text  [--trust] FP IP PORT TEXT     send a text / link to that device
@@ -262,8 +264,9 @@ def remember(dev):
 # ---------------------------------------------------------------- network
 
 def local_interfaces():
-    """IPv4 interfaces with a global address: [{name, ip, network}], the
-    default-route interface first."""
+    """IPv4 interfaces with a global address, the default-route interface first:
+    [{name, ip, subnet, network}] where subnet is the interface's own network
+    (the discovery boundary) and network the /24 around us (the probe range)."""
     out = []
     try:
         res = subprocess.run(["ip", "-4", "-j", "addr", "show", "scope", "global"], capture_output=True, text=True, timeout=3)
@@ -271,10 +274,9 @@ def local_interfaces():
             for a in iface.get("addr_info", []):
                 if a.get("family") != "inet":
                     continue
-                net = ipaddress.IPv4Interface(f"{a['local']}/{a['prefixlen']}").network
-                if net.num_addresses > 256:
-                    net = ipaddress.IPv4Interface(f"{a['local']}/24").network
-                out.append({"name": iface["ifname"], "ip": a["local"], "network": str(net)})
+                subnet = ipaddress.IPv4Interface(f"{a['local']}/{a['prefixlen']}").network
+                net = subnet if subnet.num_addresses <= 256 else ipaddress.IPv4Interface(f"{a['local']}/24").network
+                out.append({"name": iface["ifname"], "ip": a["local"], "subnet": str(subnet), "network": str(net)})
                 break
         route = subprocess.run(["ip", "-4", "-j", "route", "show", "default"], capture_output=True, text=True, timeout=3)
         default_dev = next((r.get("dev") for r in json.loads(route.stdout or "[]")), None)
@@ -286,6 +288,13 @@ def local_interfaces():
 
 # ---------------------------------------------------------------- discover
 
+def in_scope(ip, scope):
+    try:
+        return ipaddress.IPv4Address(ip) in scope
+    except ValueError:
+        return False
+
+
 class RegisterServer(HTTPServer):
     """Short-lived HTTPS endpoint for LocalSend's /register replies.
 
@@ -293,14 +302,19 @@ class RegisterServer(HTTPServer):
     announcer over HTTPS. Only that endpoint exists, bodies are capped, every
     connection gets a short timeout (TLS handshake included), and requests are
     handled one at a time. Registrations are only candidates: each one is
-    verified by a pinned connection before it is shown."""
+    verified by a pinned connection before it is shown.
 
-    def __init__(self, on_register):
+    It listens only on the discovery interface's address, and a connection
+    from outside that interface's subnet is closed right after accept(),
+    before the TLS handshake, any response, or any connection back."""
+
+    def __init__(self, on_register, bind_ip, scope, port=DEFAULT_PORT):
         self.on_register = on_register
+        self.scope = scope
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.minimum_version = ssl.TLSVersion.TLSv1_2
         self.tls.load_cert_chain(CERT_FILE, KEY_FILE)
-        super().__init__(("0.0.0.0", DEFAULT_PORT), RegisterHandler)
+        super().__init__((bind_ip, port), RegisterHandler)
 
     def server_bind(self):
         # Skip HTTPServer's reverse-DNS lookup, which can stall for seconds.
@@ -310,6 +324,9 @@ class RegisterServer(HTTPServer):
 
     def get_request(self):
         sock, addr = self.socket.accept()
+        if not in_scope(addr[0], self.scope):
+            sock.close()
+            raise OSError("registration from outside the discovery subnet")
         sock.settimeout(2.0)
         return self.tls.wrap_socket(sock, server_side=True), addr
 
@@ -332,6 +349,8 @@ class RegisterHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        if not in_scope(self.client_address[0], self.server.scope):
+            return self.reply(403)
         if self.path.split("?")[0] != API + "/register":
             return self.reply(404)
         try:
@@ -350,7 +369,20 @@ class RegisterHandler(BaseHTTPRequestHandler):
         self.reply(404)
 
 
-def discover(timeout, probe_iface=None):
+def discover(timeout, iface_name=None, probe=False):
+    """Look for devices on ONE interface (the default-route one unless named):
+    listeners bind to its address and only peers inside its subnet are
+    considered or contacted."""
+    ifaces = local_interfaces()
+    iface = next((i for i in ifaces if i["name"] == iface_name), None) if iface_name else (ifaces[0] if ifaces else None)
+    if iface is None:
+        if iface_name:
+            emit({"event": "error", "message": f"Unknown network interface: {iface_name}"[:200]})
+            os._exit(1)
+        emit({"event": "devices", "devices": []})
+        return
+    scope = ipaddress.IPv4Network(iface["subnet"])
+
     start = time.monotonic()
     deadline = start + timeout
     # Hard ceiling: whatever is still running is abandoned and the process ends.
@@ -375,6 +407,8 @@ def discover(timeout, probe_iface=None):
                     found.setdefault(fresh["fingerprint"], fresh)
 
     def candidate(data, ip):
+        if not in_scope(ip, scope):
+            return
         dev = clean_device(data, ip)
         if not dev:
             return
@@ -389,7 +423,7 @@ def discover(timeout, probe_iface=None):
     #    normal reply); the port can be taken by the LocalSend desktop app.
     register_server = None
     try:
-        register_server = RegisterServer(candidate)
+        register_server = RegisterServer(candidate, iface["ip"], scope)
         threading.Thread(target=register_server.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True).start()
     except OSError:
         register_server = None
@@ -402,8 +436,8 @@ def discover(timeout, probe_iface=None):
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if hasattr(socket, "SO_REUSEPORT"):
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        listener.bind(("", DEFAULT_PORT))
-        mreq = struct.pack("4sl", socket.inet_aton(MULTICAST_GROUP), socket.INADDR_ANY)
+        listener.bind((MULTICAST_GROUP, DEFAULT_PORT))  # group traffic only
+        mreq = struct.pack("4s4s", socket.inet_aton(MULTICAST_GROUP), socket.inet_aton(iface["ip"]))
         listener.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
         listener.settimeout(0.3)
 
@@ -421,6 +455,7 @@ def discover(timeout, probe_iface=None):
 
     sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+    sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(iface["ip"]))
     announcement = json.dumps(my_info(announce=True)).encode()
 
     def announce():
@@ -433,13 +468,9 @@ def discover(timeout, probe_iface=None):
 
     threading.Thread(target=announce, daemon=True).start()
 
-    # 3. Optional, explicit active probe of one interface's /24.
+    # 3. Optional, explicit active probe of the interface's /24.
     prober = None
-    if probe_iface:
-        iface = next((i for i in local_interfaces() if i["name"] == probe_iface), None)
-        if iface is None:
-            emit({"event": "error", "message": f"Unknown network interface: {probe_iface}"[:200]})
-            os._exit(1)
+    if probe:
         net = ipaddress.IPv4Network(iface["network"])
         hosts = [str(h) for h in net.hosts() if str(h) != iface["ip"]][:MAX_PROBE_HOSTS]
 
@@ -696,18 +727,21 @@ def main(argv):
     cmd, args = argv[0], argv[1:]
     try:
         if cmd == "discover":
-            timeout, probe = 4.0, None
+            timeout, iface, probe = 4.0, None, False
             i = 0
             while i < len(args):
                 if args[i] == "--timeout" and i + 1 < len(args):
                     timeout = max(1.0, min(10.0, float(args[i + 1])))
                     i += 2
-                elif args[i] == "--probe" and i + 1 < len(args):
-                    probe = args[i + 1][:32]
+                elif args[i] == "--interface" and i + 1 < len(args):
+                    iface = args[i + 1][:32]
                     i += 2
+                elif args[i] == "--probe":
+                    probe = True
+                    i += 1
                 else:
                     raise ValueError(f"unknown option {args[i]}")
-            discover(timeout, probe)
+            discover(timeout, iface, probe)
             sys.stdout.flush()
             os._exit(0)  # don't wait for abandoned probes
         if cmd == "interfaces":

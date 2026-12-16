@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.flipelunico.send-to-device",
   "name": "Send to Device",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "flipelunico",
   "description": "AirDrop-style sharing from the bar: send files and links to phones and computers on your network with LocalSend (iPhone, Android, Mac, Windows, Linux).",
   "license": "MIT",
